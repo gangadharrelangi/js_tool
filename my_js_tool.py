@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Fetch JavaScript into memory and scan for endpoints and potential secrets."""
+"""Scan a URL or local JavaScript folder for endpoints and potential secrets."""
 import argparse
 from collections import deque
 from html.parser import HTMLParser
 import json
+import os
+from pathlib import Path
 import re
 import sys
 from urllib.error import HTTPError, URLError
@@ -180,6 +182,49 @@ def scan(url, *, timeout=15, max_files=100, max_bytes=10 * 1024 * 1024,
     return report
 
 
+
+def scan_folder(folder, *, max_files=100, max_bytes=10 * 1024 * 1024):
+    """Recursively scan local JS files without following links or making requests."""
+    root = Path(folder).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f'Folder does not exist or is not a directory: {root}')
+    report = {'input': str(root), 'results': [], 'errors': [], 'skipped': [],
+              'truncated': False, 'requests_attempted': 0, 'files_attempted': 0}
+
+    def walk_error(exc):
+        report['errors'].append({'url': str(exc.filename or root), 'error': str(exc)})
+
+    stop = False
+    for directory, dirs, names in os.walk(root, followlinks=False, onerror=walk_error):
+        dirs.sort()
+        for name in sorted(names):
+            path = Path(directory) / name
+            if not JS_SUFFIX.search(name):
+                continue
+            if path.is_symlink():
+                report['skipped'].append({'url': str(path), 'reason': 'symbolic link'})
+                continue
+            if report['files_attempted'] >= max_files:
+                report['truncated'] = True
+                stop = True
+                break
+            report['files_attempted'] += 1
+            try:
+                with path.open('rb') as stream:
+                    data = stream.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise ValueError(f'File exceeds {max_bytes} bytes')
+                report['results'].append(findings(str(path), data.decode('utf-8-sig', 'replace')))
+            except (OSError, ValueError) as exc:
+                report['errors'].append({'url': str(path), 'error': str(exc)})
+        if stop:
+            break
+    if not report['files_attempted'] and not report['errors']:
+        report['errors'].append({'url': str(root),
+                                 'error': 'No .js, .mjs or .cjs files found in folder'})
+    return report
+
+
 def positive_int(value):
     result = int(value)
     if result <= 0:
@@ -189,19 +234,23 @@ def positive_int(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('url', nargs='?', help='Page URL or direct JavaScript URL')
-    parser.add_argument('-i', '--input', help='Alternative to positional URL')
+    parser.add_argument('target', nargs='?', help='Page URL, direct JavaScript URL, or local folder')
+    parser.add_argument('-i', '--input', help='Alternative to positional URL or folder')
     parser.add_argument('--include-external', action='store_true', help='Also fetch scripts on other origins/CDNs')
-    parser.add_argument('--max-files', type=positive_int, default=100, help='Maximum HTTP fetches (default: 100)')
-    parser.add_argument('--max-bytes', type=positive_int, default=10 * 1024 * 1024, help='Maximum bytes per response')
+    parser.add_argument('--max-files', type=positive_int, default=100, help='Maximum HTTP fetches or local files (default: 100)')
+    parser.add_argument('--max-bytes', type=positive_int, default=10 * 1024 * 1024, help='Maximum bytes per response or local file')
     parser.add_argument('--timeout', type=positive_int, default=15, help='Socket timeout in seconds')
     parser.add_argument('--json', action='store_true', help='Print JSON to stdout')
     args = parser.parse_args()
-    if bool(args.url) == bool(args.input):
-        parser.error('Provide exactly one URL, positional or -i')
+    if bool(args.target) == bool(args.input):
+        parser.error('Provide exactly one URL or folder, positional or -i')
     try:
-        report = scan(args.url or args.input, timeout=args.timeout, max_files=args.max_files,
-                      max_bytes=args.max_bytes, include_external=args.include_external)
+        target = args.target or args.input
+        if re.match(r'^https?://', target, re.I):
+            report = scan(target, timeout=args.timeout, max_files=args.max_files,
+                          max_bytes=args.max_bytes, include_external=args.include_external)
+        else:
+            report = scan_folder(target, max_files=args.max_files, max_bytes=args.max_bytes)
     except ValueError as exc:
         parser.error(str(exc))
     if args.json:
@@ -216,7 +265,7 @@ def main():
         for error in report['errors']:
             print(f"ERROR {error['url']}: {error['error']}", file=sys.stderr)
         print(f"\nScanned {len(report['results'])} script blocks/files; "
-              f"{len(report['errors'])} errors; {len(report['skipped'])} external URLs skipped.")
+              f"{len(report['errors'])} errors; {len(report['skipped'])} skipped.")
         if report['truncated']:
             print('File limit reached; results are incomplete. Increase --max-files.')
     return 1 if report['errors'] or report['truncated'] else 0

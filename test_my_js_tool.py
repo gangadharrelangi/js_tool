@@ -1,7 +1,13 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import unittest
-from my_js_tool import scan
+from my_js_tool import scan, scan_folder, findings
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+import subprocess
+import sys
+import json
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -79,6 +85,58 @@ class ScannerTests(unittest.TestCase):
     def test_invalid_scheme(self):
         with self.assertRaises(ValueError):
             scan('file:///etc/passwd')
+
+
+class FolderTests(unittest.TestCase):
+    def test_recursive_formats_parity_and_no_network(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'nested').mkdir()
+            content = "fetch('/api/users'); const key='AIza" + 'A' * 35 + "';"
+            for relative in ('app.js', 'nested/module.mjs', 'nested/common.CJS'):
+                (root / relative).write_text(content)
+            (root / 'ignore.txt').write_text(content)
+            (root / 'link.js').symlink_to(root / 'app.js')
+            (root / 'nested' / 'loop').symlink_to(root, target_is_directory=True)
+            with patch('urllib.request.OpenerDirector.open', side_effect=AssertionError('network used')):
+                result = scan_folder(folder)
+            self.assertFalse(result['errors'])
+            self.assertEqual(len(result['results']), 3)
+            self.assertEqual(result['requests_attempted'], 0)
+            self.assertEqual(len(result['skipped']), 1)
+            for item in result['results']:
+                self.assertEqual(item, findings(item['source'], content))
+            self.assertTrue(result['results'][0]['potential_secrets'])
+
+    def test_limits_empty_missing_and_read_errors(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.assertIn('No .js', scan_folder(folder)['errors'][0]['error'])
+            with self.assertRaises(ValueError):
+                scan_folder(root / 'missing')
+            (root / 'a.js').write_text('x' * 30)
+            (root / 'b.js').write_text("fetch('/api/ok')")
+            self.assertTrue(scan_folder(folder, max_files=1)['truncated'])
+            self.assertFalse(scan_folder(folder, max_files=2)['truncated'])
+            report = scan_folder(folder, max_bytes=20)
+            self.assertEqual(len(report['errors']), 1)
+            self.assertEqual(len(report['results']), 1)
+            with patch.object(Path, 'open', side_effect=PermissionError('denied')):
+                self.assertEqual(len(scan_folder(folder)['errors']), 2)
+
+    def test_cli_positional_and_input_json(self):
+        with TemporaryDirectory(prefix='js folder ') as folder:
+            (Path(folder) / 'app.js').write_text("fetch('/api/ok')")
+            script = str(Path(__file__).with_name('my_js_tool.py'))
+            for args in ([folder], ['-i', folder]):
+                run = subprocess.run([sys.executable, '-B', script, *args, '--json'],
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout)['results'][0]['endpoints'][0]['value'], '/api/ok')
+            run = subprocess.run([sys.executable, '-B', script, folder], capture_output=True, text=True)
+            self.assertIn('endpoint L1: /api/ok', run.stdout)
+            run = subprocess.run([sys.executable, '-B', script, folder + '/missing'], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2)
 
 
 if __name__ == '__main__':

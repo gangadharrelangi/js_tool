@@ -1,7 +1,7 @@
 # my_js_tool
 
 Combines the local LinkFinder endpoint patterns and SecretFinder secret patterns
-in a standalone URL scanner. Requires Python 3.9+ and only the standard library;
+in a standalone URL and local-folder scanner. Requires Python 3.9+ and only the standard library;
 no pip installation is necessary. Original tools are left intact.
 
 ```sh
@@ -10,6 +10,27 @@ python3 my_js_tool.py -i https://example.com/assets/app.js
 python3 my_js_tool.py https://example.com --include-external
 python3 my_js_tool.py https://example.com --json > results.json
 ```
+
+## Scan a local folder
+
+```sh
+python3 my_js_tool.py /path/to/js_folder
+python3 my_js_tool.py -i "/path/to/js folder"
+python3 my_js_tool.py /path/to/js_folder --json > results.json
+python3 my_js_tool.py /path/to/js_folder --max-files 1000
+```
+
+Folder mode recursively scans `.js`, `.mjs`, and `.cjs` files (case-insensitive),
+including subfolders, using the same detection and text/JSON output as URL mode.
+Sources are absolute file paths with original line numbers. It reads local files
+only; URLs/imports inside them are reported without making network requests.
+Symbolic-link files are skipped and symbolic-link directories are not traversed.
+Files are decoded as UTF-8 with optional BOM; invalid bytes are replaced.
+The default limit is 100 files and 10 MiB per file; increase `--max-files` or
+`--max-bytes` as needed. Read failures, oversized files, and empty folders are
+reported as errors (exit 1); missing/invalid folders return exit 2. File-limit
+truncation also returns exit 1. The existing JSON `errors[].url` field contains
+the local path in folder mode. Network options apply only to URL mode.
 
 HTTP response bodies are fetched into memory, scanned, and discarded. JavaScript
 source files are never saved. Reports go to stdout; redirecting output saves only
